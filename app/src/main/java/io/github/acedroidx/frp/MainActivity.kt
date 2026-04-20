@@ -161,13 +161,21 @@ class MainActivity : ComponentActivity() {
 
         preferences = getSharedPreferences("data", MODE_PRIVATE)
 
-        // 首次启动引导页
-        val isFirstLaunch = !preferences.getBoolean(PreferencesKey.FIRST_LAUNCH_DONE, false)
-        if (isFirstLaunch) {
-            startActivity(Intent(this, OnboardingActivity::class.java))
+        // 检查是否已登录
+        val frpControlPrefs = getSharedPreferences("frp_control", MODE_PRIVATE)
+        val savedUsername = frpControlPrefs.getString("username", null)
+        android.util.Log.d("MainActivity", "Saved username in prefs: $savedUsername")
+        if (savedUsername == null) {
+            android.util.Log.d("MainActivity", "Not logged in, starting LoginActivity")
+            startActivity(Intent(this, io.github.acedroidx.frp.frpcontrol.LoginActivity::class.java))
             finish()
             return
         }
+        // 手机APP用户已登录 -> 跳转到状态页面
+        android.util.Log.d("MainActivity", "Logged in as $savedUsername, starting StatusActivity")
+        startActivity(Intent(this, io.github.acedroidx.frp.frpcontrol.StatusActivity::class.java))
+        finish()
+        return
 
         // 应用"最近任务中排除"设置
         val excludeFromRecents = preferences.getBoolean(PreferencesKey.EXCLUDE_FROM_RECENTS, false)

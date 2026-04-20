@@ -20,6 +20,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.Frp"
+        android:usesCleartextTraffic="true"
         tools:targetApi="tiramisu">
         <activity
             android:name=".ConfigActivity"
@@ -27,6 +28,9 @@
         <activity android:name=".OnboardingActivity" />
         <activity android:name=".AboutActivity" />
         <activity android:name=".SettingsActivity" />
+        <activity android:name=".frpcontrol.LoginActivity" />
+        <activity android:name=".frpcontrol.StatusActivity" />
+        <activity android:name=".frpcontrol.DebugLogActivity" />
 
         <!-- Tasker Plugin Action -->
         <activity
@@ -123,6 +127,12 @@
             android:authorities="io.github.acedroidx.frp.config"
             android:exported="true"
             android:grantUriPermissions="true" />
+
+        <service
+            android:name=".frpcontrol.DeviceService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse" />
     </application>
 
 </manifest>
