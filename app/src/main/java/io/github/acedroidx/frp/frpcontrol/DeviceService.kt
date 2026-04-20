@@ -170,7 +170,6 @@ class DeviceService : Service() {
 
     private fun setupFrpcConfig(fc: ApiClient.FrpcConfig) {
         Log.d(TAG, "Setting up frpc config: server=${fc.serverAddr}:${fc.serverPort} remotePort=${fc.remotePort}")
-        // frpc 0.58 TOML format - use [[proxies]] syntax
         val config = """
 serverAddr = "${fc.serverAddr}"
 serverPort = ${fc.serverPort}
@@ -186,41 +185,32 @@ remotePort = ${fc.remotePort}
         """.trimIndent()
         Log.d(TAG, "frpc config content:\n$config")
 
-        // Use cache dir - world readable/executable, avoids permission issues
+        // Write config to cacheDir (world-readable, avoids noexec on nativeLibraryDir)
         val cacheDir = cacheDir
         cacheDir.mkdirs()
         val configFile = File(cacheDir, "frpc_control.toml")
         configFile.writeText(config)
-        Log.d(TAG, "Config written: ${configFile.absolutePath}")
-
-        // Copy frpc binary to cache dir if not already there
-        val frpcBinary = File(cacheDir, "frpc")
-        if (!frpcBinary.exists() || frpcBinary.length() == 0L) {
-            val ainfo = packageManager.getApplicationInfo(
-                packageName, android.content.pm.PackageManager.GET_SHARED_LIBRARY_FILES
-            )
-            val libFile = File(ainfo.nativeLibraryDir, "libfrpc.so")
-            Log.d(TAG, "Copying frpc from ${libFile.absolutePath} to ${frpcBinary.absolutePath}")
-            libFile.copyTo(frpcBinary, overwrite = true)
-            frpcBinary.setExecutable(true, false)
-            frpcBinary.setReadable(true, false)
-            Log.d(TAG, "frpc copied, size=${frpcBinary.length()}, executable=${frpcBinary.canExecute()}")
-        }
+        Log.d(TAG, "Config written to: ${configFile.absolutePath}")
     }
 
     private fun startFrpc() {
         try {
-            // Use cache dir - world readable/executable
+            // Execute frpc directly from nativeLibraryDir (has execute permission)
+            // Config goes to cacheDir (world-readable, but noexec)
+            val ainfo = packageManager.getApplicationInfo(
+                packageName, android.content.pm.PackageManager.GET_SHARED_LIBRARY_FILES
+            )
+            val libFile = File(ainfo.nativeLibraryDir, "libfrpc.so")
             val cacheDir = cacheDir
             val configFile = File(cacheDir, "frpc_control.toml")
-            val frpcBinary = File(cacheDir, "frpc")
 
-            Log.d(TAG, "frpc binary path: ${frpcBinary.absolutePath}, exists: ${frpcBinary.exists()}")
-            Log.d(TAG, "config file path: ${configFile.absolutePath}, exists: ${configFile.exists()}")
-            DebugLogActivity.addLog(TAG, "frpc binary: ${frpcBinary.absolutePath} exists=${frpcBinary.exists()} size=${frpcBinary.length()}")
+            Log.d(TAG, "frpc lib path: ${libFile.absolutePath}, exists: ${libFile.exists()}")
+            Log.d(TAG, "config path: ${configFile.absolutePath}, exists: ${configFile.exists()}")
+            DebugLogActivity.addLog(TAG, "frpc lib: ${libFile.absolutePath}")
+            DebugLogActivity.addLog(TAG, "config: ${configFile.absolutePath}")
 
-            if (!frpcBinary.exists()) {
-                Log.e(TAG, "frpc binary not found in cache")
+            if (!libFile.exists()) {
+                Log.e(TAG, "libfrpc.so not found")
                 return
             }
             if (!configFile.exists()) {
@@ -228,8 +218,9 @@ remotePort = ${fc.remotePort}
                 return
             }
 
-            val command = listOf(frpcBinary.absolutePath, "-c", configFile.absolutePath)
-            Log.d(TAG, "Starting frpc with command: $command")
+            // Execute directly from nativeLibraryDir with config in cacheDir
+            val command = listOf(libFile.absolutePath, "-c", configFile.absolutePath)
+            Log.d(TAG, "Starting frpc: $command")
             DebugLogActivity.addLog(TAG, "frpc cmd: $command")
 
             val processBuilder = ProcessBuilder(command)
