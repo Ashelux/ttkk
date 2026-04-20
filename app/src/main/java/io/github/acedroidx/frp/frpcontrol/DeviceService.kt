@@ -9,7 +9,6 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
-import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -28,12 +27,14 @@ class DeviceService : Service() {
     private var isRunning = false
     private var heartbeatJob: Job? = null
     private var commandJob: Job? = null
+    private var frpcProcess: Process? = null
 
     companion object {
         const val CHANNEL_ID = "device_service_channel"
         const val NOTIFICATION_ID = 1001
         const val ACTION_START = "io.github.acedroidx.frp.frpcontrol.START"
         const val ACTION_STOP = "io.github.acedroidx.frp.frpcontrol.STOP"
+        const val FRPC_CONFIG_FILENAME = "frpc_control.toml"
     }
 
     override fun onCreate() {
@@ -97,7 +98,6 @@ class DeviceService : Service() {
             // Test server connectivity before starting frpc
             if (!testServerConnectivity(fc.serverAddr, fc.serverPort)) {
                 Log.e(TAG, "Cannot reach server ${fc.serverAddr}:${fc.serverPort}, will retry in background")
-                // Still try to start frpc, it will keep retrying
             }
 
             setupFrpcConfig(fc)
@@ -112,6 +112,12 @@ class DeviceService : Service() {
         isRunning = false
         heartbeatJob?.cancel()
         commandJob?.cancel()
+        try {
+            frpcProcess?.destroyForcibly()
+            frpcProcess = null
+        } catch (e: Exception) {
+            Log.e(TAG, "Error stopping frpc: ${e.message}")
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -185,78 +191,75 @@ remotePort = ${fc.remotePort}
         """.trimIndent()
         Log.d(TAG, "frpc config content:\n$config")
 
-        // Write config to cacheDir (world-readable, avoids noexec on nativeLibraryDir)
-        val cacheDir = cacheDir
-        cacheDir.mkdirs()
-        val configFile = File(cacheDir, "frpc_control.toml")
+        // 写到 filesDir，与原版 ShellService 保持一致
+        val configFile = File(filesDir, FRPC_CONFIG_FILENAME)
         configFile.writeText(config)
-        Log.d(TAG, "Config written to: ${configFile.absolutePath}")
+        // 确保 filesDir 和配置文件对子进程可读
+        filesDir.setReadable(true, false)
+        filesDir.setExecutable(true, false)
+        configFile.setReadable(true, false)
+        Log.d(TAG, "Config written: ${configFile.absolutePath}, readable=${configFile.canRead()}")
+        DebugLogActivity.addLog(TAG, "Config written: ${configFile.absolutePath}")
     }
 
     private fun startFrpc() {
         try {
-            // Execute frpc directly from nativeLibraryDir (has execute permission)
-            // Config goes to cacheDir (world-readable, but noexec)
+            // 二进制：从 nativeLibraryDir 取完整路径（该目录有执行权限）
             val ainfo = packageManager.getApplicationInfo(
                 packageName, android.content.pm.PackageManager.GET_SHARED_LIBRARY_FILES
             )
-            val libFile = File(ainfo.nativeLibraryDir, "libfrpc.so")
-            val cacheDir = cacheDir
-            val configFile = File(cacheDir, "frpc_control.toml")
+            val frpcBinary = File(ainfo.nativeLibraryDir, "libfrpc.so")
+            val configFile = File(filesDir, FRPC_CONFIG_FILENAME)
 
-            Log.d(TAG, "frpc lib path: ${libFile.absolutePath}, exists: ${libFile.exists()}")
-            Log.d(TAG, "config path: ${configFile.absolutePath}, exists: ${configFile.exists()}")
-            DebugLogActivity.addLog(TAG, "frpc lib: ${libFile.absolutePath}")
-            DebugLogActivity.addLog(TAG, "config: ${configFile.absolutePath}")
+            Log.d(TAG, "frpc binary: ${frpcBinary.absolutePath}, exists=${frpcBinary.exists()}, size=${frpcBinary.length()}")
+            Log.d(TAG, "config file: ${configFile.absolutePath}, exists=${configFile.exists()}")
+            DebugLogActivity.addLog(TAG, "frpc binary: ${frpcBinary.absolutePath} exists=${frpcBinary.exists()}")
 
-            if (!libFile.exists()) {
-                Log.e(TAG, "libfrpc.so not found")
+            if (!frpcBinary.exists()) {
+                Log.e(TAG, "libfrpc.so not found in nativeLibraryDir")
+                DebugLogActivity.addLog(TAG, "ERROR: libfrpc.so not found")
                 return
             }
             if (!configFile.exists()) {
-                Log.e(TAG, "frpc_control.toml not found")
+                Log.e(TAG, "$FRPC_CONFIG_FILENAME not found")
+                DebugLogActivity.addLog(TAG, "ERROR: config file not found")
                 return
             }
 
-            // Execute directly from nativeLibraryDir with config in cacheDir
-            val command = listOf(libFile.absolutePath, "-c", configFile.absolutePath)
-            Log.d(TAG, "Starting frpc: $command")
+            // 关键：-c 用相对文件名，workingDir 设为 filesDir
+            // 这样 frpc 子进程继承 APP 的 UID，在 filesDir 下解析相对路径读取配置
+            // 与原版 ShellService 的做法一致
+            val command = listOf(frpcBinary.absolutePath, "-c", FRPC_CONFIG_FILENAME)
+            Log.d(TAG, "Starting frpc: $command (workDir=${filesDir.absolutePath})")
             DebugLogActivity.addLog(TAG, "frpc cmd: $command")
 
             val processBuilder = ProcessBuilder(command)
-            processBuilder.directory(cacheDir)
+            processBuilder.directory(filesDir)  // 工作目录 = 配置文件所在目录
             processBuilder.redirectErrorStream(true)
-            val process = processBuilder.start()
+            frpcProcess = processBuilder.start()
 
-            // Read frpc stdout in background (non-blocking)
+            // 后台读取 frpc 输出
             scope.launch {
                 try {
-                    process.inputStream.bufferedReader().use { reader ->
+                    frpcProcess?.inputStream?.bufferedReader()?.use { reader ->
                         reader.lineSequence().forEach { line ->
                             Log.d(TAG, "[frpc] $line")
+                            DebugLogActivity.addLog("frpc", line)
                         }
                     }
                 } catch (e: Exception) {
-                    // Stream closed when process exits
+                    Log.d(TAG, "frpc stream closed: ${e.message}")
                 }
-                val exitCode = process.exitValue()
-                Log.d(TAG, "frpc process exited with code: $exitCode")
+                val exitCode = try { frpcProcess?.exitValue() } catch (e: Exception) { -1 }
+                Log.d(TAG, "frpc exited with code: $exitCode")
+                DebugLogActivity.addLog(TAG, "frpc exited with code: $exitCode")
             }
 
-            // Monitor frpc for 5 seconds then check status
-            val checkJob = scope.launch {
-                delay(5000)
-                if (process.isAlive) {
-                    Log.d(TAG, "frpc is still running after 5s - connection OK")
-                } else {
-                    val exitCode = process.exitValue()
-                    Log.e(TAG, "frpc exited with code: $exitCode after 5s")
-                }
-            }
-
-            Log.d(TAG, "frpc started")
+            Log.d(TAG, "frpc started, pid=${frpcProcess?.toString()}")
+            DebugLogActivity.addLog(TAG, "frpc started")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start frpc", e)
+            DebugLogActivity.addLog(TAG, "Failed to start frpc: ${e.message}")
         }
     }
 
@@ -314,6 +317,12 @@ remotePort = ${fc.remotePort}
 
     override fun onDestroy() {
         super.onDestroy()
+        try {
+            frpcProcess?.destroyForcibly()
+            frpcProcess = null
+        } catch (e: Exception) {
+            Log.e(TAG, "Error stopping frpc on destroy: ${e.message}")
+        }
         scope.cancel()
     }
 }
